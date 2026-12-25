@@ -48,11 +48,11 @@
     "check:consumers": "npm run build && node test/run-consumers.ts"
   },
   "devDependencies": {
-    "@arethetypeswrong/cli": "0.18.5",
-    "@biomejs/biome": "2.6.10",
+    "@arethetypeswrong/cli": "0.18.6",
+    "@biomejs/biome": "2.6.11",
     "@openfeature/server-sdk": "1.23.0",
     "@types/node": "22.20.8",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "dependencies": {
     "@openfeature/flagd-core": "~5.0.0"

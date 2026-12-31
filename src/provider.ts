@@ -15,6 +15,7 @@ import {
 } from "@openfeature/server-sdk";
 import {
   changedKeys,
+  type Flag,
   FlagFileError,
   type FlagSet,
   flagFilePath,
@@ -25,6 +26,7 @@ import {
 } from "./flag-file.ts";
 import { retryAfterMs } from "./retry-after.ts";
 import { isRolledOutTo } from "./rollout.ts";
+import { matches } from "./rules.ts";
 import { VERSION } from "./version.ts";
 
 export const KEY_PREFIX = "satee_server_";
@@ -97,14 +99,27 @@ export function describeFailure(error: unknown): string {
   return typeof code === "string" ? `${error.name}: ${code}` : error.name;
 }
 
+const OFF_BY_DEFAULT = { value: false, variant: "off", reason: StandardResolutionReasons.DEFAULT } as const;
+
 // A caller without a usable key gets the flag's off value, not an error: on an error the SDK returns the caller's default,
 // so a caller passing true would turn a 10% rollout on for every keyless request.
 function resolveRollout(rollout: Rollout, targetingKey: unknown): ResolutionDetails<boolean> {
-  if (typeof targetingKey !== "string" || targetingKey === "") {
-    return { value: false, variant: "off", reason: StandardResolutionReasons.DEFAULT };
-  }
+  if (typeof targetingKey !== "string" || targetingKey === "") return OFF_BY_DEFAULT;
   const on = isRolledOutTo(rollout.prefix, targetingKey, rollout.share);
   return { value: on, variant: on ? "on" : "off", reason: StandardResolutionReasons.TARGETING_MATCH };
+}
+
+// Undefined for a plain flag. Never an error: on an error the SDK returns the caller's default, so one odd attribute
+// would turn the flag on for a caller passing true.
+function resolveTargeting(
+  { rules, rollout }: Flag,
+  context: EvaluationContext,
+): ResolutionDetails<boolean> | undefined {
+  if (rules?.some((rule) => matches(rule, context))) {
+    return { value: true, variant: "on", reason: StandardResolutionReasons.TARGETING_MATCH };
+  }
+  if (rollout) return resolveRollout(rollout, context.targetingKey);
+  return rules && OFF_BY_DEFAULT;
 }
 
 export class SateeProvider implements Provider {
@@ -389,8 +404,8 @@ export class SateeProvider implements Provider {
     return this.#resolve((held) => {
       const resolved = held.evaluator.resolveBooleanEvaluation(key, defaultValue, context, logger);
       const flag = Object.hasOwn(held.flags, key) ? held.flags[key] : undefined;
-      if (flag?.state !== "ENABLED" || flag.rollout === undefined) return resolved;
-      return { ...resolved, ...resolveRollout(flag.rollout, context.targetingKey) };
+      if (flag?.state !== "ENABLED") return resolved;
+      return { ...resolved, ...resolveTargeting(flag, context) };
     }, defaultValue);
   }
 

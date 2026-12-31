@@ -17,13 +17,26 @@ import { type Clock, testClock } from "../../src/provider.ts";
 export const suiteFile = (path: string) => new URL(`../conformance-suite/${path}`, import.meta.url);
 export const readSuiteJson = <T>(path: string): T => JSON.parse(readFileSync(suiteFile(path), "utf8")) as T;
 
-export type Capability = "status" | "events" | "stale" | "logs" | "non-string-targeting-key";
+export type Capability =
+  | "status"
+  | "events"
+  | "stale"
+  | "logs"
+  | "non-string-targeting-key"
+  | "request-headers"
+  | "retry-after"
+  | "visibility"
+  | "storage"
+  | "development-warning"
+  | "context";
 export const CAPABILITIES: ReadonlySet<Capability> = new Set([
   "status",
   "events",
   "stale",
   "logs",
   "non-string-targeting-key",
+  "request-headers",
+  "retry-after",
 ]);
 
 type Timer = { at: number; seq: number; fire: () => void };
@@ -376,7 +389,10 @@ async function checkEvaluation(name: string, step: Step, client: Client) {
   const flag = step.flag as string;
   const fallback = step.default;
   // Typed as a string, but the SDK hands a context from JavaScript to the provider as it is.
-  const context = "targetingKey" in step ? ({ targetingKey: step.targetingKey } as EvaluationContext) : {};
+  const context = {
+    ...(step.attributes as Record<string, unknown> | undefined),
+    ...("targetingKey" in step ? { targetingKey: step.targetingKey } : {}),
+  } as EvaluationContext;
   const evaluations: Record<string, () => Promise<EvaluationDetails<FlagValue>>> = {
     boolean: () => client.getBooleanDetails(flag, fallback as boolean, context),
     string: () => client.getStringDetails(flag, fallback as string, context),

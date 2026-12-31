@@ -4,13 +4,14 @@ import { it } from "node:test";
 import { promisify } from "node:util";
 import { changedKeys, FlagFileError, flagFilePath, parseFlagFile, readBody } from "../src/flag-file.ts";
 import { sha256Hex } from "../src/provider.ts";
+import { matches, parseRule } from "../src/rules.ts";
 import { exampleFlags } from "./fixture-server.ts";
 import { silentLogger } from "./helpers.ts";
 
 it("derives the file path from the key as the published test vector says", async () => {
   assert.equal(
     await flagFilePath("7Rq2mXv9KpL4nTz8WbY3cHd6", sha256Hex),
-    "/v2/b0c0c965477220edb232a9cabcfb54fc/flags.json",
+    "/v3/b0c0c965477220edb232a9cabcfb54fc/flags.json",
   );
 });
 
@@ -77,12 +78,50 @@ it("hands flagd-core a rolled-out flag without its targeting, so none of the fil
   assert.equal(file.flags.r?.rollout?.share, 100);
 });
 
+const targeted = (...conditions: [attribute: string, ...values: string[]][]) => {
+  const branches = conditions.flatMap(([attribute, ...values]) => [{ in: [{ var: attribute }, values] }, "on"]);
+  return JSON.stringify({
+    state: "ENABLED",
+    variants: { on: true, off: false },
+    defaultVariant: "off",
+    targeting: { if: [...branches, null] },
+  });
+};
+
+it("hands flagd-core a targeted flag without its rules, so none of the file's JSON Logic runs", () => {
+  const file = parseFlagFile(fileWith(`"t":${targeted(["plan", "pro"])}`), undefined, silentLogger);
+  const resolved = file.evaluator.resolveBooleanEvaluation("t", true, { plan: "pro" }, silentLogger);
+  assert.equal(resolved.reason, "STATIC");
+  assert.equal(resolved.value, false);
+  assert.equal(file.flags.t?.rules?.length, 1);
+});
+
 it("names a flag enabled in both files as changed when its share changes or it goes between plain and rolled out", () => {
   const plain = '{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"off"}';
   const flagsOf = (flags: string) => parseFlagFile(fileWith(flags), undefined, silentLogger).flags;
   const before = flagsOf(`"share":${rolledOut(10)},"same":${rolledOut(10)},"starts":${plain},"ends":${rolledOut(10)}`);
   const after = flagsOf(`"share":${rolledOut(50)},"same":${rolledOut(10)},"starts":${rolledOut(10)},"ends":${plain}`);
   assert.deepEqual(changedKeys(before, after).sort(), ["ends", "share", "starts"]);
+});
+
+it("names a flag as changed when one value of a rule is replaced or only its second rule changes", () => {
+  const flagsOf = (flags: string) => parseFlagFile(fileWith(flags), undefined, silentLogger).flags;
+  const two = targeted(["plan", "pro"], ["team", "ops"]);
+  const before = flagsOf(
+    `"value":${targeted(["plan", "pro", "team"])},"second":${two},"attribute":${two},"same":${two}`,
+  );
+  const after = flagsOf(
+    `"value":${targeted(["plan", "pro", "free"])},"second":${targeted(["plan", "pro"], ["team", "web"])},` +
+      `"attribute":${targeted(["plan", "pro"], ["group", "ops"])},"same":${two}`,
+  );
+  assert.deepEqual(changedKeys(before, after).sort(), ["attribute", "second", "value"]);
+});
+
+it("matches an attribute only when the context holds it itself", () => {
+  const rule = parseRule({ in: [{ var: "plan" }, ["pro"]] });
+  assert.ok(rule);
+  assert.equal(matches(rule, Object.create({ plan: "pro" })), false);
+  assert.equal(matches(rule, { plan: "pro" }), true);
 });
 
 it("refuses a body that is only a JSON string without hanging", () => {
@@ -138,7 +177,7 @@ it("imports no Node built-ins of its own and runs on a Web Crypto hash without B
     { env: { FLAGS: exampleFlags, NODE_OPTIONS: process.env.NODE_OPTIONS ?? "" }, timeout: 10_000 },
   );
   assert.deepEqual(JSON.parse(stdout), {
-    path: "/v2/b0c0c965477220edb232a9cabcfb54fc/flags.json",
+    path: "/v3/b0c0c965477220edb232a9cabcfb54fc/flags.json",
     revision: 42,
     changed: ["beta-banner", "new-checkout"],
   });

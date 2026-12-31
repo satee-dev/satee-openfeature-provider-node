@@ -1,15 +1,20 @@
 import { FlagdCore } from "@openfeature/flagd-core";
 import type { Logger } from "@openfeature/server-sdk";
+import { isObject, onlyMember } from "./json.ts";
 import { bucketingPrefix } from "./rollout.ts";
+import { parseRule, type Rule, sameRules } from "./rules.ts";
 
 /** A flag on for the targeting keys whose bucket is below `share`; `prefix` is the flag's `bucketingPrefix`. */
 export type Rollout = { readonly share: number; readonly prefix: Uint8Array };
 
-type Flag = {
+export type Flag = {
   state: "ENABLED" | "DISABLED";
   variants: { on: true; off: false };
   defaultVariant: "on" | "off";
   metadata?: unknown;
+  /** Present on a targeted flag, which is on for everyone a rule matches. */
+  rules?: readonly Rule[];
+  /** The share for callers no rule matches, which is every caller on a flag without rules. */
   rollout?: Rollout;
 };
 
@@ -30,7 +35,7 @@ export async function flagFilePath(secret: string, sha256Hex: Sha256Hex): Promis
   const hash = await sha256Hex(`satee-flags-v1:${secret}`);
   if (!/^[0-9a-f]{64}$/.test(hash)) throw new FlagFileError("hash is not SHA-256 hex");
   const pathId = hash.slice(0, 32);
-  return `/v2/${pathId}/flags.json`;
+  return `/v3/${pathId}/flags.json`;
 }
 
 export async function readBody(response: Response): Promise<string> {
@@ -41,9 +46,6 @@ export async function readBody(response: Response): Promise<string> {
 // creates) would set the merged object's prototype.
 const withoutProtoKey = (value: Record<string, unknown>): Record<string, unknown> =>
   Object.fromEntries(Object.entries(value).filter(([key]) => key !== "__proto__"));
-
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 // Compares values as JSON.parse produces them, so key order does not matter.
 function jsonEqual(a: unknown, b: unknown): boolean {
@@ -92,15 +94,34 @@ const isWeight = (bucket: unknown, variant: string): bucket is [string, number] 
   bucket[1] >= 0 &&
   bucket[1] <= 100;
 
-// The only targeting a Satee flag may carry, written one way so that every provider reads it alike. Returns the
-// share of a rollout, or undefined for any other targeting.
-function shareOf(targeting: unknown): number | undefined {
-  if (!isObject(targeting) || Object.keys(targeting).length !== 1 || !Object.hasOwn(targeting, "fractional")) return;
-  const buckets = targeting.fractional;
+// The share of a rollout, written one way so that every provider reads it alike, or undefined for anything else.
+function shareOf(rollout: unknown): number | undefined {
+  const buckets = onlyMember(rollout, "fractional");
   if (!Array.isArray(buckets) || buckets.length !== 2) return;
   const [on, off] = buckets;
   if (!isWeight(on, "on") || !isWeight(off, "off") || on[1] + off[1] !== 100) return;
   return on[1];
+}
+
+type Targeting = { share?: number; rules?: Rule[] };
+
+// Reads the two forms of targeting a Satee flag may carry, a rollout or
+// `{"if": [condition, "on", ..., rollout or null]}`, or returns undefined for any other targeting.
+function parseTargeting(targeting: unknown): Targeting | undefined {
+  const share = shareOf(targeting);
+  if (share !== undefined) return { share };
+  const branches = onlyMember(targeting, "if");
+  if (!Array.isArray(branches) || branches.length < 3 || branches.length % 2 === 0) return;
+  const rules: Rule[] = [];
+  for (let i = 0; i < branches.length - 1; i += 2) {
+    const rule = parseRule(branches[i]);
+    if (rule === undefined || branches[i + 1] !== "on") return;
+    rules.push(rule);
+  }
+  const last = branches.at(-1);
+  if (last === null) return { rules };
+  const shareOfOthers = shareOf(last);
+  return shareOfOthers === undefined ? undefined : { rules, share: shareOfOthers };
 }
 
 const isFlag = (flag: unknown): flag is Flag =>
@@ -122,19 +143,19 @@ export function parseFlagFile(body: string, heldRevision: number | undefined, lo
   if (!isObject(file) || !isObject(file.flags) || "$evaluators" in file) {
     throw new FlagFileError("file is not a Satee flag file");
   }
-  const shares = new Map<string, number>();
+  const targetings = new Map<string, Targeting>();
   for (const [key, flag] of Object.entries(file.flags)) {
     if (!hasTargeting(flag)) continue;
-    const share = shareOf(flag.targeting);
-    if (share === undefined || flag.defaultVariant !== "off") {
-      throw new FlagFileError(`flag "${key}" carries targeting other than a rollout`);
+    const targeting = parseTargeting(flag.targeting);
+    if (targeting === undefined || flag.defaultVariant !== "off") {
+      throw new FlagFileError(`flag "${key}" carries targeting in a form Satee does not write`);
     }
-    shares.set(key, share);
+    targetings.set(key, targeting);
   }
   // Targeting is JSON Logic that flagd-core runs on the event loop, where a few hundred bytes can
   // block it for minutes. flagd-core reads keys this check cannot see (inherited through a flag's
-  // "__proto__"), so it gets a body holding only the fields copied here, and rollouts are bucketed
-  // from the share alone.
+  // "__proto__"), so it gets a body holding only the fields copied here, and rules and rollouts are
+  // evaluated from the parsed targeting alone.
   const flagsOnly = Object.fromEntries(
     Object.entries(file.flags).map(([key, flag]) => [
       key,
@@ -171,8 +192,15 @@ export function parseFlagFile(body: string, heldRevision: number | undefined, lo
   }
   const flags = Object.fromEntries(
     Object.entries(flagsOnly as Record<string, Flag>).map(([key, flag]) => {
-      const share = shares.get(key);
-      return [key, share === undefined ? flag : { ...flag, rollout: { share, prefix: bucketingPrefix(key) } }];
+      const { rules, share } = targetings.get(key) ?? {};
+      return [
+        key,
+        {
+          ...flag,
+          ...(rules && { rules }),
+          ...(share !== undefined && { rollout: { share, prefix: bucketingPrefix(key) } }),
+        },
+      ];
     }),
   );
   return { revision, flags, evaluator };
@@ -186,7 +214,9 @@ export function changedKeys(before: FlagSet["flags"], after: FlagSet["flags"]): 
     if (was.state !== now.state) return true;
     return (
       now.state === "ENABLED" &&
-      (was.defaultVariant !== now.defaultVariant || was.rollout?.share !== now.rollout?.share)
+      (was.defaultVariant !== now.defaultVariant ||
+        was.rollout?.share !== now.rollout?.share ||
+        !sameRules(was.rules, now.rules))
     );
   });
 }

@@ -154,7 +154,7 @@ describe("conformance: path IDs", () => {
   }
 });
 
-type Expected = { value?: unknown; variant?: string; reason: string; rollout?: number };
+type Expected = { value?: unknown; variant?: string; reason: string; rollout?: number; targeted?: true };
 type Fixture =
   | { file: string; expect: "accepted"; flags: Record<string, Expected>; absent?: string[] }
   | { file: string; expect: "rejected"; rule: string };
@@ -179,8 +179,21 @@ type ManyKeys = {
   shares: number[];
   vectors: { targetingKey: string; expect: Record<string, Variant> }[];
 };
+type TargetingVectors = {
+  flags: {
+    fixture: string;
+    flag: string;
+    vectors: {
+      id: string;
+      context: Record<string, unknown>;
+      requires?: Capability[];
+      expect: { value: boolean; variant: Variant; reason: string };
+    }[];
+  }[];
+};
 const rolloutVectors = readSuiteJson<RolloutVectors>("vectors/rollout.json");
 const manyKeys = readSuiteJson<ManyKeys>("vectors/rollout-10000.json");
+const targetingVectors = readSuiteJson<TargetingVectors>("vectors/targeting.json");
 
 /** Evaluates a flag rolled out to `share` with every targeting key and keyless context the vectors list for it. */
 function rolloutSteps(flag: string, share: number): Step[] {
@@ -217,11 +230,32 @@ function rolloutSteps(flag: string, share: number): Step[] {
   return [...bucketed, ...keyless];
 }
 
+/** Evaluates a targeted flag of the fixture with every context the targeting vectors list for it. */
+function targetingSteps(fixture: string, flag: string): Step[] {
+  const vectors = targetingVectors.flags.find((f) => f.fixture === fixture && f.flag === flag)?.vectors;
+  if (!vectors) throw new Error(`vectors/targeting.json has no flag ${flag} in ${fixture}`);
+  return vectors.map(({ id, context, requires, expect }): Step => {
+    const { targetingKey, ...attributes } = context;
+    return {
+      step: "evaluate",
+      about: `${flag} ${id}`,
+      flag,
+      type: "boolean",
+      ...("targetingKey" in context ? { targetingKey } : {}),
+      attributes,
+      ...(requires ? { requires } : {}),
+      default: !expect.value,
+      expect,
+    };
+  });
+}
+
 /** Evaluates each listed flag with a default that differs from the flag's value, so the result shows which was used. */
 function evaluationSteps(fixture: string, flags: Record<string, Expected>, absent: string[]): Step[] {
   const definitions = flagsOf(fixture);
   const present = Object.entries(flags).flatMap(([flag, want]): Step[] => {
     if (want.rollout !== undefined) return rolloutSteps(flag, want.rollout);
+    if (want.targeted) return targetingSteps(fixture, flag);
     if (want.reason === "DISABLED") {
       const definition = definitions[flag] as FlagDefinition;
       const fallback = !definition.variants[definition.defaultVariant];
